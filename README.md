@@ -268,6 +268,18 @@ full decision record ships in this repo
 ([`robot-factory/records/024s1-saint-economics-decision-record.md`](robot-factory/records/024s1-saint-economics-decision-record.md)),
 stamped, as every S.A.I.N.T. record is, agreement-not-verification.
 
+## Skillgorhythm
+
+**The room's newest build is not an answer. It is a way of writing work down.** Skillgorhythm starts from a worry anyone who works for a living now shares: that what they know how to do will be taken, automated, and handed back to them as a service. The response built here runs the other way. A person records their own workflow, on video, in screenshots, in their own narration and files, and that record becomes a **blueprint**: the job written down plainly enough that a person, or a machine, can follow it step by step. Blueprint, evidence, and parameters together make a **workload**: one file, owned by the person whose work it is, living on their own computer. The slogan is the whole argument: your skill, your rhythm, your machine. The rallying line is shorter: don't get automated. Do the automating.
+
+The library is public. On December 9, 2026, the workload format, its checker, and the first seven workloads were published at [github.com/number-5-alive/skillgorhythm](https://github.com/number-5-alive/skillgorhythm). Every workload in it passes a format checker; a blueprint that fails the checker is not in the library, whatever folder it sits in. The seven cover real recurring work from this project and the business around it: website repairs, a meeting-notes digest, analytics installs, topic research. Each carries its own version and a record of every run, and each one changes only the same way everything here changes: a run is recorded, the run gets a debrief, the debrief makes proposals, and the owner rules. Nothing promotes itself.
+
+Two companion pieces shipped the same week. The **Skillgorhythm Workload Maker** is a free add-on that interviews a person about a job they do and drafts their first workload for them. It was built for Claude first, and it is free forever by the owner's ruling, because a format everyone can make files in is worth more than a tollbooth at the first file. And the **Office** is a third body beside the Robot Factory and S.A.I.N.T.: where the Factory builds and S.A.I.N.T. deliberates, the Office does, running commissioned workloads one verified pass at a time. Its charter was ruled in on December 9, 2026, at Stage 1, the most supervised stage, under a $25 monthly ceiling on API seats.
+
+The grades, because this project prints those too: the library build passed its grading 7 of 7. The Workload Maker's grading came back mixed, 5 passes, 2 partial, 2 unverified, 0 failures, and the partials and unverifieds are named in its record rather than smoothed over. Its trial install, run end to end against an invented dog walker's Friday round-up, produced a blueprint that passed the checker. The add-on itself is still a draft awaiting a promotion decision, and the record will say so until that changes.
+
+Its next test is behavioral, not editorial. Three real recurring jobs get run under its lookup contract, each filed as a run record with a debrief, before anything about the arrangement is called proven. The count today is 0 of 3, by design: earlier runs predate the contract and do not count. The Office graduates from Stage 1 only on run evidence, by the owner's ruling.
+
 ## The bridge
 
 On November 4, 2026, the moderator and Johnny got a return
