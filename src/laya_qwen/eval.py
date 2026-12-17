@@ -35,14 +35,14 @@ def run_one(pipeline, item: simpleqa.Item) -> dict:
     row = {"id": item.id, "question": item.question, "gold": item.answer, "topic": item.topic}
     try:
         ans = pipeline(item.question)
-        row.update(response=ans.text, verified=ans.verified, meta=ans.meta)
+        row.update(response=ans.text, verified=ans.verified, meta=ans.meta, outcome=ans.meta.get("outcome", "answered"))
         row["grade"] = grader.grade(item.question, item.answer, ans.text)
         if "draft_texts" in ans.meta:  # grade every draft so a grouping replay needs no new GPU time
             row["meta"]["draft_grades"] = [
                 grader.grade(item.question, item.answer, t) if t else "not_attempted" for t in ans.meta["draft_texts"]
             ]
     except Exception as e:
-        row.update(response=None, verified=None, meta={}, grade="error", error=f"{type(e).__name__}: {e}")
+        row.update(response=None, verified=None, meta={}, grade="error", outcome="error", error=f"{type(e).__name__}: {e}")
         traceback.print_exc()
     return row
 
@@ -112,10 +112,16 @@ def metrics(rows: list[dict]) -> dict:
 def summarize(run: str) -> dict:
     rows = latest_rows(run)
     summary = {"run": run, "overall": metrics(rows)}
-    labelled = [r for r in rows if r.get("verified") is not None]
+    labelled = [r for r in rows if r.get("verified") is not None or r.get("outcome")]
     if labelled:
-        summary["verified"] = metrics([r for r in labelled if r["verified"]])
-        summary["unverified_guess"] = metrics([r for r in labelled if not r["verified"]])
+        # task 067: answered / abstained / error are distinct; the verified bucket holds verified answers only
+        def outcome(r):
+            return r.get("outcome") or ("error" if r.get("grade") == "error" else "answered")
+        answered = [r for r in labelled if outcome(r) == "answered"]
+        summary["verified"] = metrics([r for r in answered if r.get("verified") is True])
+        summary["unverified_answer"] = metrics([r for r in answered if r.get("verified") is not True])
+        summary["abstained"] = metrics([r for r in labelled if outcome(r) == "abstained"])
+        summary["error"] = metrics([r for r in labelled if outcome(r) == "error"])
     secs = [r["meta"]["seconds"] for r in rows if r.get("meta", {}).get("seconds") is not None]
     if secs:
         secs.sort()

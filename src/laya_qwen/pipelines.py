@@ -1,5 +1,6 @@
 """Answering pipelines, one per design stage. Each takes a question and returns an Answer."""
 
+import re
 from dataclasses import dataclass, field
 
 from . import ollama
@@ -178,10 +179,125 @@ def decide(texts: list[str], answers: list[str | None], groups: list[list[int]],
             return "cluster_error", DECLINE_TEXT, False, None
         return "cluster_error", UNVERIFIED_PREFIX + texts[first], False, first
     if len(top) >= AGREE:
-        return "agreed_answer", texts[top[0]], True, top[0]
+        # Agreement only: verified stays False here; decide_with_evidence() upgrades it when the claims check out.
+        return "agreed_answer", texts[top[0]], False, top[0]
     if declined >= AGREE or not top:
-        return ("agreed_decline" if declined >= AGREE else "all_declined"), DECLINE_TEXT, True, None
+        # A decline is an abstention, not a verified answer.
+        return ("agreed_decline" if declined >= AGREE else "all_declined"), DECLINE_TEXT, False, None
     return "unverified_guess", UNVERIFIED_PREFIX + texts[top[0]], False, top[0]
+
+
+# --- Claim evidence (Findings 01 + 04): agreement between drafts is not verification. -----------------------
+# An agreed answer is labelled verified only when every factual claim in the chosen draft is backed by a sentence
+# in one retrieved passage. The check is deterministic and lexical (no extra model call) and fails closed: any
+# unsupported claim, contradiction, missing evidence or checker error means "not verified". A failed check
+# qualifies the answer (text kept, label withheld, gaps named); it never edits the answer text.
+
+_SENT = re.compile(r"(?<=[.!?])\s+(?=[\"'(\[]?[A-Z0-9])")
+_TOK = re.compile(r"\d[\d,]*(?:\.\d+)?|[A-Za-z][A-Za-z'\-]*")
+_STOP = {
+    "a", "an", "the", "it", "its", "this", "that", "these", "those", "there", "here", "in", "on", "at", "of", "for",
+    "to", "by", "with", "from", "and", "or", "but", "as", "is", "are", "was", "were", "be", "been", "has", "have",
+    "had", "he", "she", "they", "we", "you", "i", "his", "her", "their", "our", "your", "yes", "no", "not",
+    "also", "which", "who", "whom", "what", "when", "where", "while", "about", "according", "approximately",
+    "around", "some", "most", "many", "more", "than", "into", "over", "under", "after", "before", "during",
+    "however", "because", "since", "so", "if", "then", "both", "each", "other", "such", "only", "very", "known",
+}
+
+
+def _pf(p, name, default=None):
+    """Field from a Passage object or a code-shelf dict."""
+    return p.get(name, default) if isinstance(p, dict) else getattr(p, name, default)
+
+
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for s in _SENT.split(text or "") if s.strip()]
+
+
+def _tokens(s: str):
+    """(key tokens, content words). Key tokens: numbers (commas dropped) and capitalised non-stopwords, lowercased.
+    Content words: other lowercase words of 4+ letters that are not stopwords."""
+    key, content = set(), set()
+    for t in _TOK.findall(s):
+        if t[0].isdigit():
+            key.add(t.replace(",", "").rstrip("."))
+        elif t.lower() in _STOP:
+            continue
+        elif t[0].isupper():
+            key.add(t.lower())
+        elif len(t) >= 4:
+            content.add(t.lower())
+    return key, content
+
+
+def _words(s: str) -> set[str]:
+    return {t.replace(",", "").rstrip(".") if t[0].isdigit() else t.lower() for t in _TOK.findall(s)}
+
+
+def check_claims(text: str, hits) -> dict:
+    """Split the answer into sentence claims and look for a supporting passage sentence for each.
+
+    A claim is supported when one passage sentence contains all of its key tokens (names, numbers) and at least
+    half of its other content words. Each claim records the span, passage id, source version, authority,
+    freshness (revision date) and any contradicting spans (same names, different numbers)."""
+    psents = []
+    for p in hits or []:
+        for s in _sentences(_pf(p, "text", "") or ""):
+            psents.append((p, s, _words(s)))
+    claims = []
+    for c in _sentences(text):
+        key, content = _tokens(c)
+        if not key:
+            continue  # no names or numbers: connective filler, not a checkable factual claim
+        rec = {"claim": c, "supported": False, "passage_id": None, "span": None, "source_version": None,
+               "authority": None, "freshness": None, "title": None, "contradictions": []}
+        nums = {k for k in key if k[0].isdigit()}
+        names = key - nums
+        for p, s, words in psents:
+            if key <= words and (not content or len(content & words) >= len(content) / 2):
+                if not rec["supported"]:
+                    src = _pf(p, "source", "") or ""
+                    rec.update(supported=True, span=s, source_version=src or None,
+                               authority=src.split("-")[0].split(":")[0] or None,
+                               passage_id=_pf(p, "passage_id") or _pf(p, "doc") or _pf(p, "id"),
+                               freshness=_pf(p, "rev_date"), title=_pf(p, "title"))
+            elif nums and names and names <= words:
+                other = {w for w in words if w[0].isdigit()} - nums
+                if other and not (nums & words):
+                    rec["contradictions"].append(
+                        {"passage_id": _pf(p, "passage_id") or _pf(p, "doc") or _pf(p, "id"), "span": s})
+        claims.append(rec)
+    gaps = [r["claim"] for r in claims if not r["supported"]]
+    conflicts = [r["claim"] for r in claims if r["contradictions"]]
+    return {"claims": claims, "supported_all": bool(claims) and not gaps and not conflicts,
+            "gaps": gaps, "conflicts": conflicts, "error": None}
+
+
+def evidence_passed(evidence) -> bool:
+    return bool(evidence and evidence.get("supported_all") and not evidence.get("error")
+                and not evidence.get("conflicts"))
+
+
+def decide_with_evidence(texts, answers, groups, cluster_failed=False, hits=None):
+    """decide() plus the claim check. Returns (decision, text, verified, chosen_draft, evidence).
+
+    verified is True only for an agreed answer whose evidence check passed; evidence is None when no answer was
+    agreed (guesses and declines are never verified)."""
+    decision, text, verified, chosen = decide(texts, answers, groups, cluster_failed)
+    evidence = None
+    if decision == "agreed_answer":
+        try:
+            evidence = check_claims(texts[chosen], hits)
+        except Exception as e:  # a broken checker must never produce a Verified label
+            evidence = {"claims": [], "supported_all": False, "gaps": [], "conflicts": [],
+                        "error": f"{type(e).__name__}: {e}"}
+        verified = evidence_passed(evidence)
+    return decision, text, verified, chosen, evidence
+
+
+def outcome_of(chosen) -> str:
+    """Run-record outcome: 'answered' when a draft's text is returned, 'abstained' for a decline."""
+    return "abstained" if chosen is None else "answered"
 
 
 def agree(question: str, k: int = 5, config=None) -> Answer:
@@ -208,8 +324,10 @@ def agree(question: str, k: int = 5, config=None) -> Answer:
     meta["cluster_seconds"] = round(time.monotonic() - t0, 3)
     meta.update(answers=answers, groups=groups, declined=sum(a is None for a in answers))
 
-    decision, text, verified, chosen = decide(texts, answers, groups, "cluster_error" in meta)
-    meta.update(decision=decision, chosen_draft=chosen, seconds=round(time.monotonic() - start, 1))
+    decision, text, verified, chosen, evidence = decide_with_evidence(texts, answers, groups,
+                                                                      "cluster_error" in meta, hits)
+    meta.update(decision=decision, chosen_draft=chosen, outcome=outcome_of(chosen), evidence=evidence,
+                seconds=round(time.monotonic() - start, 1))
     return Answer(text=text, verified=verified, meta=meta)
 
 

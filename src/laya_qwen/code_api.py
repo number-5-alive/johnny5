@@ -91,9 +91,11 @@ def code_search(q: str, source: str = Query("all", pattern="^(all|so|docs)$"),
         searched += [{"index": name, "available": True, "source": s, "source_label": label(s, i),
                       "vintage": i.get("vintage")} for s, i in srcs.items()]
         rows = db.execute(
-            "SELECT p.rowid, p.title, p.url, p.text, p.source, bm25(passages, 5.0, 0.0, 1.0, 2.0, 0.0) AS s, "
-            "m.doc, m.vintage, m.meta FROM passages p JOIN passage_meta m ON m.passage_rowid = p.rowid "
-            "WHERE passages MATCH ? ORDER BY s LIMIT ?", (expr, limit)).fetchall()
+            "WITH top AS MATERIALIZED (SELECT rowid r, bm25(passages, 5.0, 0.0, 1.0, 2.0, 0.0) s "
+            "FROM passages WHERE passages MATCH ? ORDER BY s LIMIT ?) "
+            "SELECT p.rowid, p.title, p.url, p.text, p.source, top.s, m.doc, m.vintage, m.meta "
+            "FROM top JOIN passages p ON p.rowid = top.r JOIN passage_meta m ON m.passage_rowid = top.r "
+            "ORDER BY top.s", (expr, limit)).fetchall()
         results += [packet(r, srcs, attribution) for r in rows]
     results.sort(key=lambda r: r["bm25"])  # bm25: lower is better; scales differ slightly between indexes
     return {"query": q, "source": source, "tag": tag, "count": len(results[:limit]), "results": results[:limit],

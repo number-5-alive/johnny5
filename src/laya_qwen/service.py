@@ -25,7 +25,11 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import code_shelf, hangglider, ollama, pipelines, status_endpoint, tracing
+from . import butterfly_shelves, code_shelf, hangglider, ollama, pipelines, status_endpoint, tracing
+try:
+    from . import bridge
+except Exception:  # the bridge must never be able to break the lanes
+    bridge = None
 
 CONFIG_PATH = Path(os.environ.get("LAYA_QWEN_SERVICE_CONFIG", "~/laya-data/service.json")).expanduser()
 LOG_DIR = Path(os.environ.get("LAYA_QWEN_SERVICE_LOG", "~/laya-data/service-log")).expanduser()
@@ -183,6 +187,8 @@ def run_job(model: str, messages: list[dict], say, entry: dict, started: float) 
         trace_info: dict = {}  # values only the trace needs; the JSONL entry stays exactly as before
         text = _answer(model, messages, say, entry, started, cfg, tr, trace_info)
         outcome = OUTCOMES.get(entry.get("decision"), "not fact-checked")
+        if entry.get("decision") == "agreed_answer" and not entry.get("verified"):
+            outcome = "agreed (not verified)"  # task 067: agreement alone is not verification
         if outcome == "guess" and not cfg.get("show_guesses", True):
             outcome = "no reliable answer"
         root.set(laya__route=entry.get("route", "plain"), laya__decision=outcome,
@@ -209,10 +215,24 @@ def _answer(model: str, messages: list[dict], say, entry: dict, started: float, 
         out = _code_shelf_answer(question, say, entry, started, cfg, tr, trace_info)
         if out is not None:
             return out
+    if model == "butterfly" and butterfly_shelves.maps_enabled():  # task 035; flag off -> skipped entirely
+        out = butterfly_shelves.maps_answer(question, say, entry)
+        if out is not None:
+            return out + footer("ℹ️ Fast mode: maps shelf answer, not cross-checked (unverified source)")
+    if model == "butterfly" and butterfly_shelves.code_enabled():  # task 035; flag off -> skipped entirely
+        passages = butterfly_shelves.code_passages(question, say, entry)
+        if passages is not None:
+            return _butterfly_code_draft(question, passages, say, entry, tr)
     if not is_factual(question, entry, tr):
         entry["route"] = "plain"
         say("Not a lookup question: answering with plain qwen")
-        return plain_answer(messages, tr=tr) + footer("ℹ️ Not fact-checked (not a lookup question)")
+        ctx = bridge.context_block() if bridge else ""
+        if ctx and model == "butterfly":
+            messages = messages + [{"role": "system", "content": ctx}]
+        out = plain_answer(messages, tr=tr) + footer("ℹ️ Not fact-checked (not a lookup question)")
+        if ctx and model == "grasshopper":
+            out += "\n\n" + ctx
+        return out
     entry["route"] = "facts"
 
     with tracing.span(tr, "retrieve", "RETRIEVER", input__value=question) as sp:
@@ -232,6 +252,10 @@ def _answer(model: str, messages: list[dict], say, entry: dict, started: float, 
     if model == "butterfly":
         say("Writing the answer")
         msgs = pipelines.rag_messages(question, hits)
+        if bridge:
+            ctx = bridge.context_block()
+            if ctx:
+                msgs = msgs + [{"role": "system", "content": ctx}]
         with tracing.span(tr, "draft", "LLM", laya__draft_index=1) as sp:
             r = ollama.chat(msgs, think=True, options={**ollama.THINKING_OPTIONS, "num_ctx": 16384, "num_predict": 12000})
             sp.set(**tracing.llm_attrs(ollama.MODEL, msgs, r))
@@ -267,17 +291,31 @@ def _answer(model: str, messages: list[dict], say, entry: dict, started: float, 
         except Exception as e:
             answers, groups, failed = [None] * len(texts), [], True
             entry["cluster_error"] = f"{type(e).__name__}: {e}"
-        decision, text, verified, chosen = pipelines.decide(texts, answers, groups, failed)
+        decision, text, verified, chosen, evidence = pipelines.decide_with_evidence(texts, answers, groups, failed, hits)
         n, top, declined = len(texts), len(groups[0]) if groups else 0, sum(a is None for a in answers)
         fraction = round((declined if decision in ("agreed_decline", "all_declined") else top) / n, 3) if n else None
         sp.set(laya__decision=decision, laya__agreement_fraction=fraction, laya__drafts=n, laya__top_group=top,
                laya__declined=declined, laya__answers=[a or "(declined)" for a in answers],
                laya__groups=json.dumps(groups), output__value=decision)
-    entry.update(drafts=texts, answers=answers, groups=groups, decision=decision, chosen_draft=chosen)
+    entry.update(drafts=texts, answers=answers, groups=groups, decision=decision, chosen_draft=chosen,
+                 verified=verified, outcome=pipelines.outcome_of(chosen), evidence=evidence)
     trace_info["agreement_fraction"] = fraction
     with tracing.span(tr, "compose", "CHAIN") as sp:
-        out = _compose(decision, text, texts, chosen, n, top, declined, hits, cfg)
+        out = _compose(decision, text, texts, chosen, n, top, declined, hits, cfg, evidence)
         sp.set(output__value=out)
+    if bridge and decision in ("agreed_decline", "all_declined"):
+        try:
+            bridge.file_escalation(
+                "escalation",
+                f"Grasshopper abstained ({decision}): {question[:90]}",
+                f"Question: {question}\nDecision: {decision}; drafts: {n}; passages retrieved: {len(hits)}.",
+                slug="abstention")
+        except Exception:
+            pass
+    if bridge:
+        ctx = bridge.context_block()
+        if ctx:
+            out += "\n\n" + ctx
     return out
 
 
@@ -323,18 +361,39 @@ def _code_shelf_answer(question: str, say, entry: dict, started: float, cfg: dic
         except Exception as e:
             answers, groups, failed = [None] * len(texts), [], True
             entry["cluster_error"] = f"{type(e).__name__}: {e}"
-        decision, text, verified, chosen = pipelines.decide(texts, answers, groups, failed)
+        decision, text, verified, chosen, evidence = pipelines.decide_with_evidence(texts, answers, groups, failed, passages)
         n, top, declined = len(texts), len(groups[0]) if groups else 0, sum(a is None for a in answers)
         fraction = round((declined if decision in ("agreed_decline", "all_declined") else top) / n, 3) if n else None
         sp.set(laya__decision=decision, laya__agreement_fraction=fraction, laya__code_shelf="unverified")
-    entry.update(drafts=texts, answers=answers, groups=groups, decision=decision, chosen_draft=chosen)
+    entry.update(drafts=texts, answers=answers, groups=groups, decision=decision, chosen_draft=chosen,
+                 verified=verified, outcome=pipelines.outcome_of(chosen), evidence=evidence)
     trace_info["agreement_fraction"] = fraction
-    return _compose(decision, text, texts, chosen, n, top, declined, None, cfg) + "\n\n" + code_shelf.provenance_block(passages)
+    return _compose(decision, text, texts, chosen, n, top, declined, None, cfg, evidence) + "\n\n" + code_shelf.provenance_block(passages)
 
 
-def _compose(decision, text, texts, chosen, n, top, declined, hits, cfg) -> str:
+def _butterfly_code_draft(question: str, passages: list[dict], say, entry: dict, tr) -> str:
+    """Butterfly over the code shelf (task 035; UNVERIFIED source): one draft from the librarian's passages, the
+    usual butterfly fast stamp, then the code-shelf provenance block. No panel, no agreement check."""
+    say("Writing the answer")
+    msgs = code_shelf.code_messages(question, passages)
+    with tracing.span(tr, "draft", "LLM", laya__draft_index=1, laya__code_shelf="unverified") as sp:
+        r = ollama.chat(msgs, think=True, options={**ollama.THINKING_OPTIONS, "num_ctx": 16384, "num_predict": 12000})
+        sp.set(**tracing.llm_attrs(ollama.MODEL, msgs, r))
+    entry["decision"] = "fast"
+    return (r.content + footer("ℹ️ Fast mode: one answer, not cross-checked") + "\n\n"
+            + code_shelf.provenance_block(passages))
+
+
+def _compose(decision, text, texts, chosen, n, top, declined, hits, cfg, evidence=None) -> str:
     if decision == "agreed_answer":
-        return text + footer(f"✅ Verified ({top}/{n} drafts agree)", hits)
+        # task 067: agreement and verification are separate lines; the label needs a passing evidence check
+        agree = f"{top} of {n} drafts agree"
+        if pipelines.evidence_passed(evidence):
+            return text + footer(f"{agree}\n✅ Verified: every claim is backed by a cited passage", hits)
+        if not evidence or evidence.get("error"):
+            return text + footer(f"{agree}\n⚠️ Not verified: evidence check failed", hits)
+        missing = "; ".join(evidence.get("gaps", []) + [f"sources disagree on: {c}" for c in evidence.get("conflicts", [])])
+        return text + footer(f"{agree}\n⚠️ Not verified: no supporting passage for: {missing}", hits)
     if decision in ("agreed_decline", "all_declined"):
         return pipelines.DECLINE_TEXT + footer(f"No reliable answer found ({declined}/{n} drafts found no answer)",
                                                hits, "Searched")
